@@ -4924,6 +4924,9 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
         for executor, stuck_tis in self._executor_to_workloads(tasks_stuck_in_queued, session).items():
             try:
                 for ti in stuck_tis:
+                    if not self._lock_ti_if_still_stuck_in_queued(ti, session=session):
+                        self.log.debug("Task no longer stuck in queued; skipping. task_instance=%s", ti)
+                        continue
                     executor.revoke_task(ti=ti)
                     self._maybe_requeue_stuck_ti(
                         ti=ti,
@@ -4943,6 +4946,28 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 TI.queued_by_job_id == self.job.id,
             )
         )
+
+    def _lock_ti_if_still_stuck_in_queued(self, ti: TaskInstance, *, session: Session) -> bool:
+        """
+        Lock the TI row and return whether it is still in the queue attempt that was found stuck.
+
+        The TI was loaded earlier and may since have been started by a worker, or deferred and queued again.
+        The lock keeps it unchanged until the caller commits.
+        """
+        locked_ti_id = session.scalar(
+            with_row_locks(
+                select(TI.id).where(
+                    TI.id == ti.id,
+                    TI.state == TaskInstanceState.QUEUED,
+                    TI.queued_dttm == ti.queued_dttm,
+                    TI.queued_by_job_id == self.job.id,
+                ),
+                of=TI,
+                session=session,
+                skip_locked=True,
+            )
+        )
+        return locked_ti_id is not None
 
     def _maybe_requeue_stuck_ti(self, *, ti, session, executor):
         """

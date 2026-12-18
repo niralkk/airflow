@@ -6609,6 +6609,70 @@ class TestSchedulerJob:
         assert states == ["failed", "failed"]
         mock_executors[0].fail.assert_called()
 
+    @pytest.mark.parametrize(
+        "concurrent_update",
+        [
+            pytest.param({"state": TaskInstanceState.DEFERRED, "queued_by_job_id": None}, id="deferred"),
+            pytest.param({"state": TaskInstanceState.RUNNING}, id="running"),
+            pytest.param({"queued_dttm": timezone.datetime(2026, 1, 1, 12, 0, 0)}, id="queued-again"),
+        ],
+    )
+    @conf_vars({("scheduler", "num_stuck_in_queued_retries"): "2"})
+    def test_handle_stuck_queued_tasks_skips_ti_changed_after_selection(
+        self, dag_maker, session, mock_executors, concurrent_update
+    ):
+        """A TI that left the queue attempt after being selected as stuck is neither revoked nor rescheduled."""
+        with dag_maker("test_stuck_queued_changed_after_selection"):
+            EmptyOperator(task_id="op1")
+
+        dr = dag_maker.create_dagrun()
+        ti = dr.get_task_instances(session=session)[0]
+        scheduler_job = Job()
+        session.add(scheduler_job)
+        session.flush()
+        ti.state = TaskInstanceState.QUEUED
+        ti.queued_dttm = timezone.datetime(2026, 1, 1, 11, 0, 0)
+        ti.queued_by_job_id = scheduler_job.id
+        session.commit()
+
+        scheduler = SchedulerJobRunner(job=scheduler_job, num_runs=0)
+        scheduler._task_queued_timeout = 300
+        original = scheduler._executor_to_workloads
+
+        def select_then_change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            # The worker changes the row after the scheduler selected it, so the loaded TI stays stale.
+            session.execute(
+                update(TaskInstance)
+                .where(TaskInstance.id == ti.id)
+                .values(**concurrent_update)
+                .execution_options(synchronize_session=False)
+            )
+            return result
+
+        with (
+            time_machine.travel(timezone.datetime(2026, 1, 1, 12, 0, 0), tick=False),
+            _loader_mock(mock_executors),
+            mock.patch.object(
+                scheduler, "_executor_to_workloads", autospec=True, side_effect=select_then_change
+            ),
+        ):
+            scheduler._handle_tasks_stuck_in_queued()
+
+        session.expire_all()
+        ti = session.get(TaskInstance, ti.id)
+        assert ti.state == concurrent_update.get("state", TaskInstanceState.QUEUED)
+        mock_executors[0].revoke_task.assert_not_called()
+        mock_executors[0].fail.assert_not_called()
+        assert (
+            session.scalars(
+                select(Log.event).where(
+                    Log.dag_id == dr.dag_id, Log.run_id == dr.run_id, Log.task_id == ti.task_id
+                )
+            ).all()
+            == []
+        )
+
     def test_revoke_task_not_imp_tolerated(self, dag_maker, session, caplog):
         """Test that if executor no implement revoke_task then we don't blow up."""
         with dag_maker("test_fail_stuck_queued_tasks"):
