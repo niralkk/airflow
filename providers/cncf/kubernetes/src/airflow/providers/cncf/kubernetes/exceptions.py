@@ -39,3 +39,7 @@ class KubernetesApiError(AirflowException):
 
 class KubernetesApiPermissionError(AirflowException):
     """Raised when an error is encountered while trying access Kubernetes API."""
+
+
+class PodInterruptedFailure(AirflowException):
+    """Raised when the task was interrupted by ``on_kill`` while its pod was still being awaited."""

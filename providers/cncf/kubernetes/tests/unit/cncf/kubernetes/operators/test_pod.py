@@ -36,6 +36,7 @@ from kubernetes.client.exceptions import ApiException
 from airflow.exceptions import AirflowProviderDeprecationWarning
 from airflow.models import DAG, DagModel, DagRun, TaskInstance
 from airflow.providers.cncf.kubernetes import pod_generator
+from airflow.providers.cncf.kubernetes.exceptions import PodInterruptedFailure
 from airflow.providers.cncf.kubernetes.operators.pod import (
     POD_IDENTIFIER_STATE_KEY,
     KubernetesPodOperator,
@@ -3116,6 +3117,41 @@ class TestKubernetesPodOperatorDurableExecution:
             } in caplog
         else:
             assert {"event": re.compile(r"on_kill_action is keep_pod, but .*")} not in caplog
+
+    @pytest.mark.parametrize("on_kill_action", ["delete_pod", "keep_pod"])
+    def test_execute_sync_fails_when_on_kill_ran_during_completion_wait(self, on_kill_action):
+        """A pod that finishes after on_kill ran must still fail the task, not return success."""
+        k = KubernetesPodOperator(
+            image="ubuntu:16.04",
+            task_id="task",
+            name="hello",
+            log_pod_spec_on_failure=False,
+            on_kill_action=on_kill_action,
+        )
+        context = create_context(k)
+        context["ti"] = MagicMock(spec=TaskInstance, try_number=1, max_tries=1)
+        succeeded_pod = k8s.V1Pod(
+            metadata=k8s.V1ObjectMeta(name="hello", namespace="default"),
+            status=k8s.V1PodStatus(phase=PodPhase.SUCCEEDED),
+        )
+
+        def _sigterm_while_waiting(pod):
+            # The task runner's SIGTERM handler calls on_kill() and then lets execute() carry on.
+            k.on_kill()
+
+        with (
+            patch.object(
+                k, "build_pod_request_obj", autospec=True, return_value=k8s.V1Pod(metadata=k8s.V1ObjectMeta())
+            ),
+            patch.object(k, "get_or_create_pod", autospec=True, return_value=succeeded_pod),
+            patch.object(k, "find_pod", autospec=True, return_value=succeeded_pod),
+            patch.object(k, "await_pod_start", autospec=True),
+            patch.object(k, "await_init_containers_completion", autospec=True),
+            patch.object(k, "await_pod_completion", autospec=True, side_effect=_sigterm_while_waiting),
+            patch.object(PodManager, "await_pod_completion", autospec=True, return_value=succeeded_pod),
+        ):
+            with pytest.raises(PodInterruptedFailure, match="hello"):
+                k.execute_sync(context)
 
     def test_durable_true_without_state_store_fallsback(self):
         """No task_state_store key in context (e.g. Airflow <3.3): unchanged label-search behavior."""

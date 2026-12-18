@@ -59,6 +59,7 @@ from airflow.providers.cncf.kubernetes.backcompat.backwards_compat_converters im
     convert_volume_mount,
 )
 from airflow.providers.cncf.kubernetes.callbacks import ExecutionMode, KubernetesPodOperatorCallback
+from airflow.providers.cncf.kubernetes.exceptions import PodInterruptedFailure
 from airflow.providers.cncf.kubernetes.hooks.kubernetes import KubernetesHook
 from airflow.providers.cncf.kubernetes.kubernetes_helper_functions import (
     POD_NAME_MAX_LENGTH,
@@ -982,6 +983,14 @@ class KubernetesPodOperator(BaseOperator):
             pod_to_clean = self.pod or self.pod_request_obj
             self.post_complete_action(
                 pod=pod_to_clean, remote_pod=self.remote_pod, context=context, result=result
+            )
+
+        # cleanup() skips a killed pod and the pod may have reached a terminal phase before the
+        # deletion took effect, so only this check stops an interrupted task from reporting success.
+        if self._killed:
+            raise PodInterruptedFailure(
+                f"Pod {cast('k8s.V1ObjectMeta', pod_to_clean.metadata).name} was interrupted by on_kill "
+                "before the task finished."
             )
 
         if self.do_xcom_push:
